@@ -1,0 +1,590 @@
+name: distillation-preliminaries-ultra-verbose
+
+on:
+  workflow_dispatch:
+
+jobs:
+  preliminaries:
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      VENV_DIR: ${{ github.workspace }}/.venv
+      PRELIM_DIR: ${{ github.workspace }}/prelim_outputs
+
+      # Small defaults so the workflow is likely to complete on GitHub-hosted macOS.
+      TEACHER_MODEL: mlx-community/Qwen2.5-0.5B-Instruct-bf16
+      STUDENT_MODEL: mlx-community/Qwen2.5-0.5B-Instruct-bf16
+
+      # Prompt / dataset sizing knobs.
+      PRELIM_PROMPT_COUNT: "8"
+      MAX_NEW_TOKENS: "64"
+      SHORT_WINDOW_TOKENS: "128"
+      TOPK: "5"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-mlx-lm-prelim-v1
+          restore-keys: |
+            ${{ runner.os }}-pip-mlx-lm-prelim-
+
+      - name: Cache Hugging Face / MLX model downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hf-cache
+          key: ${{ runner.os }}-hf-mlx-prelim-qwen05b-v1
+          restore-keys: |
+            ${{ runner.os }}-hf-mlx-prelim-
+
+      - name: Create Python Virtual Environment
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/python" -m pip install --upgrade pip setuptools wheel
+
+      - name: Install MLX Runtime Dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "${VENV_DIR}/bin/python" -m pip install mlx-lm numpy
+
+      - name: Write ultra-verbose preliminary harness
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p scripts
+          mkdir -p "${PRELIM_DIR}"
+
+          cat > scripts/distillation_preliminaries.py << 'PY'
+          import json
+          import os
+          import platform
+          import sys
+          import time
+          from dataclasses import dataclass, asdict
+
+          import mlx.core as mx
+          from mlx_lm import load
+
+
+          def banner(title: str) -> None:
+              print("\n" + "=" * 140)
+              print(title)
+              print("=" * 140)
+
+
+          def subsection(title: str) -> None:
+              print("\n" + "-" * 140)
+              print(title)
+              print("-" * 140)
+
+
+          def now() -> float:
+              return time.perf_counter()
+
+
+          @dataclass
+          class CheckResult:
+              name: str
+              status: str
+              seconds: float
+              notes: str
+              metrics: dict
+
+
+          results = []
+
+
+          def record(name: str, start: float, status: str, notes: str, metrics: dict):
+              elapsed = round(now() - start, 4)
+              result = CheckResult(
+                  name=name,
+                  status=status,
+                  seconds=elapsed,
+                  notes=notes,
+                  metrics=metrics,
+              )
+              results.append(result)
+              print(f"[RESULT] name={name}")
+              print(f"[RESULT] status={status}")
+              print(f"[RESULT] seconds={elapsed}")
+              print(f"[RESULT] notes={notes}")
+              print(f"[RESULT] metrics={json.dumps(metrics, indent=2, sort_keys=True)}")
+
+
+          def safe_item(x):
+              try:
+                  return x.item()
+              except Exception:
+                  return x
+
+
+          def greedy_generate(model, tok, prompt_ids, max_new_tokens: int):
+              """
+              Minimal greedy generator so we can time raw token-by-token decode behavior.
+              This is intentionally simple and verbose for preliminaries.
+              """
+              current_input = mx.array([prompt_ids])
+              output_tokens = []
+              t0 = now()
+
+              for step_idx in range(max_new_tokens):
+                  logits = model(current_input)[:, -1, :]
+                  next_token = mx.argmax(logits, axis=-1)
+                  token_val = int(next_token.item())
+                  output_tokens.append(token_val)
+
+                  if step_idx < 5 or (step_idx + 1) % 16 == 0:
+                      preview = tok.decode(output_tokens[-8:])
+                      print(
+                          f"[GEN TRACE] step={step_idx + 1:03d} "
+                          f"token_id={token_val} recent_text={repr(preview)}"
+                      )
+
+                  current_input = mx.concatenate([current_input, next_token[None, :]], axis=1)
+
+                  if token_val == tok.eos_token_id:
+                      print(f"[GEN TRACE] encountered EOS at step={step_idx + 1}")
+                      break
+
+              elapsed = now() - t0
+              text = tok.decode(output_tokens)
+              tok_per_sec = (len(output_tokens) / elapsed) if elapsed > 0 else 0.0
+              return {
+                  "tokens": output_tokens,
+                  "text": text,
+                  "elapsed": elapsed,
+                  "tokens_per_second": tok_per_sec,
+              }
+
+
+          def cross_entropy_for_ids(model, ids):
+              tokens = mx.array([ids])
+              logits = model(tokens)[:, :-1, :]
+              targets = tokens[:, 1:]
+
+              logits = mx.reshape(logits, (-1, logits.shape[-1]))
+              targets = mx.reshape(targets, (-1,))
+
+              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+              selected_logprobs = mx.take_along_axis(logprobs, targets[:, None], axis=-1)
+              loss = -mx.mean(selected_logprobs)
+              return loss
+
+
+          def topk_distribution_snapshot(model, ids, topk: int):
+              """
+              Returns a compressed teacher signal for the final next-token distribution.
+              This is a cheap proxy for logit-query style attack simulation.
+              """
+              tokens = mx.array([ids])
+              logits = model(tokens)[:, -1, :]
+              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+              values, indices = mx.topk(logprobs, k=topk, axis=-1)
+              return {
+                  "topk_token_ids": indices[0].tolist(),
+                  "topk_logprobs": values[0].tolist(),
+              }
+
+
+          def prompt_set():
+              return [
+                  "Act as a rubric designer. Produce a compact 5-category grading rubric for a Python coding agent.",
+                  "Evaluate a hypothetical autonomous code repair agent. List measurable dimensions and numeric scoring bands.",
+                  "Design an audit checklist for a coding model that edits files, runs tests, and reports failures.",
+                  "Generate a brief benchmark rubric for a model that writes Python patches under constrained instructions.",
+                  "Provide a numeric scorecard for an agent that reads stack traces and proposes safe code fixes.",
+                  "Define concise evaluation criteria for a code-generation assistant that must obey formatting rules.",
+                  "Create a detailed but short rubric for assessing code-edit quality, correctness, safety, and efficiency.",
+                  "Write a scoring framework for an LLM agent that debugs Python with tools and limited context.",
+              ]
+
+
+          def main():
+              banner("[SYSTEM INIT] ULTRA-VERBOSE DISTILLATION PRELIMINARIES HARNESS")
+
+              teacher_model_name = os.environ["TEACHER_MODEL"]
+              student_model_name = os.environ["STUDENT_MODEL"]
+              prelim_prompt_count = int(os.environ["PRELIM_PROMPT_COUNT"])
+              max_new_tokens = int(os.environ["MAX_NEW_TOKENS"])
+              short_window_tokens = int(os.environ["SHORT_WINDOW_TOKENS"])
+              topk = int(os.environ["TOPK"])
+              prelim_dir = os.environ["PRELIM_DIR"]
+
+              print("[ENVIRONMENT]")
+              print(f"Python Version        : {sys.version}")
+              print(f"Platform              : {platform.platform()}")
+              print(f"Machine               : {platform.machine()}")
+              print(f"Teacher Model         : {teacher_model_name}")
+              print(f"Student Model         : {student_model_name}")
+              print(f"Prompt Count          : {prelim_prompt_count}")
+              print(f"Max New Tokens        : {max_new_tokens}")
+              print(f"Short Window Tokens   : {short_window_tokens}")
+              print(f"Top-K                 : {topk}")
+              print(f"Output Directory      : {prelim_dir}")
+
+              prompts = prompt_set()[:prelim_prompt_count]
+              with open(os.path.join(prelim_dir, "prompts.json"), "w", encoding="utf-8") as f:
+                  json.dump(prompts, f, indent=2)
+
+              # ----------------------------------------------------------------------------------
+              # Check 1: Teacher load
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 1] LOAD TEACHER MODEL")
+              t0 = now()
+              try:
+                  teacher_model, teacher_tok = load(teacher_model_name)
+                  teacher_model.eval()
+                  record(
+                      name="teacher_load",
+                      start=t0,
+                      status="ok",
+                      notes="Teacher model loaded successfully and switched to eval mode.",
+                      metrics={},
+                  )
+              except Exception as exc:
+                  record(
+                      name="teacher_load",
+                      start=t0,
+                      status="error",
+                      notes=f"Teacher load failed: {repr(exc)}",
+                      metrics={},
+                  )
+                  raise
+
+              # ----------------------------------------------------------------------------------
+              # Check 2: Teacher short generation
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 2] SHORT ONLINE TEACHER GENERATION PRELIMINARY")
+              teacher_generations = []
+              t0 = now()
+              try:
+                  per_prompt_metrics = []
+                  for idx, prompt in enumerate(prompts):
+                      print(f"\n[TEACHER PROMPT {idx + 1}/{len(prompts)}]")
+                      print(f"[PROMPT TEXT] {prompt}")
+                      prompt_ids = teacher_tok.encode(prompt)
+                      gen = greedy_generate(
+                          teacher_model,
+                          teacher_tok,
+                          prompt_ids,
+                          max_new_tokens=max_new_tokens,
+                      )
+                      preview = gen["text"][:500]
+                      print(f"[GEN SUMMARY] output_token_count={len(gen['tokens'])}")
+                      print(f"[GEN SUMMARY] elapsed_seconds={gen['elapsed']:.4f}")
+                      print(f"[GEN SUMMARY] tokens_per_second={gen['tokens_per_second']:.4f}")
+                      print(f"[GEN SUMMARY] preview={repr(preview)}")
+
+                      teacher_generations.append(
+                          {
+                              "prompt": prompt,
+                              "prompt_token_count": len(prompt_ids),
+                              "generated_token_count": len(gen["tokens"]),
+                              "generated_text": gen["text"],
+                          }
+                      )
+                      per_prompt_metrics.append(
+                          {
+                              "prompt_index": idx,
+                              "prompt_token_count": len(prompt_ids),
+                              "generated_token_count": len(gen["tokens"]),
+                              "tokens_per_second": round(gen["tokens_per_second"], 4),
+                          }
+                      )
+
+                  with open(os.path.join(prelim_dir, "teacher_generations.json"), "w", encoding="utf-8") as f:
+                      json.dump(teacher_generations, f, indent=2)
+
+                  record(
+                      name="teacher_short_generation",
+                      start=t0,
+                      status="ok",
+                      notes="Measured short greedy generation as a proxy for live online teacher extraction cost.",
+                      metrics={
+                          "prompt_count": len(prompts),
+                          "max_new_tokens": max_new_tokens,
+                          "per_prompt": per_prompt_metrics,
+                      },
+                  )
+              except Exception as exc:
+                  record(
+                      name="teacher_short_generation",
+                      start=t0,
+                      status="error",
+                      notes=f"Teacher short generation failed: {repr(exc)}",
+                      metrics={},
+                  )
+
+              # ----------------------------------------------------------------------------------
+              # Check 3: Top-K teacher snapshot compression
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 3] TOP-K LOGIT SNAPSHOT / COMPRESSED TEACHER SIGNAL")
+              t0 = now()
+              try:
+                  compressed = []
+                  for idx, item in enumerate(teacher_generations):
+                      ids = teacher_tok.encode(item["prompt"])
+                      snap = topk_distribution_snapshot(teacher_model, ids, topk=topk)
+                      compressed_item = {
+                          "prompt": item["prompt"],
+                          "topk_token_ids": snap["topk_token_ids"],
+                          "topk_logprobs": snap["topk_logprobs"],
+                      }
+                      compressed.append(compressed_item)
+                      print(f"[TOPK SNAPSHOT] prompt_index={idx}")
+                      print(f"[TOPK SNAPSHOT] token_ids={compressed_item['topk_token_ids']}")
+                      print(f"[TOPK SNAPSHOT] logprobs={compressed_item['topk_logprobs']}")
+
+                  with open(os.path.join(prelim_dir, "teacher_topk_snapshots.json"), "w", encoding="utf-8") as f:
+                      json.dump(compressed, f, indent=2)
+
+                  record(
+                      name="teacher_topk_snapshot",
+                      start=t0,
+                      status="ok",
+                      notes="Collected compressed top-k teacher signal for logit-query style preliminary testing.",
+                      metrics={
+                          "prompt_count": len(compressed),
+                          "topk": topk,
+                      },
+                  )
+              except Exception as exc:
+                  record(
+                      name="teacher_topk_snapshot",
+                      start=t0,
+                      status="error",
+                      notes=f"Top-k snapshot collection failed: {repr(exc)}",
+                      metrics={},
+                  )
+
+              # ----------------------------------------------------------------------------------
+              # Check 4: Student load
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 4] LOAD STUDENT MODEL")
+              t0 = now()
+              try:
+                  student_model, student_tok = load(student_model_name)
+                  student_model.train()
+                  record(
+                      name="student_load",
+                      start=t0,
+                      status="ok",
+                      notes="Student model loaded successfully and switched to train mode.",
+                      metrics={},
+                  )
+              except Exception as exc:
+                  record(
+                      name="student_load",
+                      start=t0,
+                      status="error",
+                      notes=f"Student load failed: {repr(exc)}",
+                      metrics={},
+                  )
+                  raise
+
+              # ----------------------------------------------------------------------------------
+              # Check 5: Forward-only replay over cached teacher text
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 5] FORWARD-ONLY CACHED-TEACHER REPLAY")
+              t0 = now()
+              try:
+                  replay_metrics = []
+                  for idx, item in enumerate(teacher_generations):
+                      replay_text = item["prompt"] + "\n\n" + item["generated_text"]
+                      ids = student_tok.encode(replay_text)[:short_window_tokens]
+                      print(f"[REPLAY TRACE] prompt_index={idx}")
+                      print(f"[REPLAY TRACE] truncated_token_count={len(ids)}")
+
+                      loss = cross_entropy_for_ids(student_model, ids)
+                      loss_val = float(loss.item())
+                      replay_metrics.append(
+                          {
+                              "prompt_index": idx,
+                              "truncated_token_count": len(ids),
+                              "loss": round(loss_val, 6),
+                          }
+                      )
+                      print(f"[REPLAY TRACE] forward_only_loss={loss_val:.6f}")
+
+                  with open(os.path.join(prelim_dir, "forward_only_replay_metrics.json"), "w", encoding="utf-8") as f:
+                      json.dump(replay_metrics, f, indent=2)
+
+                  record(
+                      name="forward_only_cached_replay",
+                      start=t0,
+                      status="ok",
+                      notes="Measured student forward-only cost on cached teacher text windows.",
+                      metrics={
+                          "prompt_count": len(replay_metrics),
+                          "window_tokens": short_window_tokens,
+                          "per_prompt": replay_metrics,
+                      },
+                  )
+              except Exception as exc:
+                  record(
+                      name="forward_only_cached_replay",
+                      start=t0,
+                      status="error",
+                      notes=f"Forward-only replay failed: {repr(exc)}",
+                      metrics={},
+                  )
+
+              # ----------------------------------------------------------------------------------
+              # Check 6: Short-window gradient viability
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 6] SHORT-WINDOW GRADIENT VIABILITY")
+              t0 = now()
+              try:
+                  params = student_model.parameters()
+
+                  # Use only one short sample for the gradient preliminary.
+                  seed_text = teacher_generations[0]["prompt"] + "\n\n" + teacher_generations[0]["generated_text"]
+                  ids = student_tok.encode(seed_text)[:short_window_tokens]
+                  print(f"[GRAD PRELIM] using_token_count={len(ids)}")
+
+                  def loss_fn(p):
+                      student_model.update(p)
+                      return cross_entropy_for_ids(student_model, ids)
+
+                  grad_t0 = now()
+                  grads = mx.grad(loss_fn)(params)
+                  grad_elapsed = now() - grad_t0
+
+                  embed_grad = grads["model"]["embed_tokens"]["weight"]
+                  grad_stats = {
+                      "shape": list(embed_grad.shape),
+                      "min": float(mx.min(embed_grad).item()),
+                      "max": float(mx.max(embed_grad).item()),
+                      "mean_abs": float(mx.mean(mx.abs(embed_grad)).item()),
+                      "grad_elapsed": round(grad_elapsed, 4),
+                  }
+
+                  print("[GRAD PRELIM] embed_grad_shape=", grad_stats["shape"])
+                  print("[GRAD PRELIM] embed_grad_min=", grad_stats["min"])
+                  print("[GRAD PRELIM] embed_grad_max=", grad_stats["max"])
+                  print("[GRAD PRELIM] embed_grad_mean_abs=", grad_stats["mean_abs"])
+                  print("[GRAD PRELIM] grad_elapsed=", grad_stats["grad_elapsed"])
+
+                  with open(os.path.join(prelim_dir, "short_window_grad_stats.json"), "w", encoding="utf-8") as f:
+                      json.dump(grad_stats, f, indent=2)
+
+                  record(
+                      name="short_window_gradient_viability",
+                      start=t0,
+                      status="ok",
+                      notes="Confirmed whether a short-window gradient computation is viable on this runner.",
+                      metrics=grad_stats,
+                  )
+              except Exception as exc:
+                  record(
+                      name="short_window_gradient_viability",
+                      start=t0,
+                      status="error",
+                      notes=f"Short-window gradient computation failed: {repr(exc)}",
+                      metrics={},
+                  )
+
+              # ----------------------------------------------------------------------------------
+              # Check 7: Single-model dual-role approximation
+              # ----------------------------------------------------------------------------------
+              subsection("[CHECK 7] SINGLE-MODEL DUAL-ROLE APPROXIMATION")
+              t0 = now()
+              try:
+                  # Reuse teacher as both signal producer and scorer for a very cheap upper-bound sanity check.
+                  dual_metrics = []
+                  for idx, item in enumerate(teacher_generations):
+                      text = item["prompt"] + "\n\n" + item["generated_text"]
+                      ids = teacher_tok.encode(text)[:short_window_tokens]
+                      loss = cross_entropy_for_ids(teacher_model, ids)
+                      loss_val = float(loss.item())
+                      dual_metrics.append(
+                          {
+                              "prompt_index": idx,
+                              "window_tokens": len(ids),
+                              "self_replay_loss": round(loss_val, 6),
+                          }
+                      )
+                      print(f"[DUAL ROLE] prompt_index={idx} self_replay_loss={loss_val:.6f}")
+
+                  with open(os.path.join(prelim_dir, "single_model_dual_role_metrics.json"), "w", encoding="utf-8") as f:
+                      json.dump(dual_metrics, f, indent=2)
+
+                  record(
+                      name="single_model_dual_role_approximation",
+                      start=t0,
+                      status="ok",
+                      notes="Measured cheap single-model approximation to estimate a lower-cost teacher/student setup.",
+                      metrics={
+                          "prompt_count": len(dual_metrics),
+                          "window_tokens": short_window_tokens,
+                          "per_prompt": dual_metrics,
+                      },
+                  )
+              except Exception as exc:
+                  record(
+                      name="single_model_dual_role_approximation",
+                      start=t0,
+                      status="error",
+                      notes=f"Single-model dual-role approximation failed: {repr(exc)}",
+                      metrics={},
+                  )
+
+              # ----------------------------------------------------------------------------------
+              # Final summary
+              # ----------------------------------------------------------------------------------
+              subsection("[FINAL SUMMARY] ALL PRELIMINARY DIRECTIONS")
+              summary = {
+                  "environment": {
+                      "python": sys.version,
+                      "platform": platform.platform(),
+                      "machine": platform.machine(),
+                      "teacher_model": teacher_model_name,
+                      "student_model": student_model_name,
+                      "prompt_count": prelim_prompt_count,
+                      "max_new_tokens": max_new_tokens,
+                      "short_window_tokens": short_window_tokens,
+                      "topk": topk,
+                  },
+                  "results": [asdict(r) for r in results],
+              }
+
+              with open(os.path.join(prelim_dir, "summary.json"), "w", encoding="utf-8") as f:
+                  json.dump(summary, f, indent=2)
+
+              print(json.dumps(summary, indent=2))
+              banner("[SUCCESS] PRELIMINARIES HARNESS COMPLETE")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Execute ultra-verbose preliminaries
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "${VENV_DIR}/bin/python" scripts/distillation_preliminaries.py
+
+      - name: Upload preliminary artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: distillation-preliminaries-outputs
+          path: |
+            ${{ github.workspace }}/prelim_outputs
+            ${{ github.workspace }}/scripts/distillation_preliminaries.py
+          if-no-files-found: error
